@@ -1,4 +1,4 @@
-FROM node:22-alpine AS build
+FROM node:22.23.4-alpine AS build
 RUN corepack enable
 WORKDIR /app
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* ./
@@ -7,7 +7,7 @@ RUN pnpm install --filter @mailroom/api --frozen-lockfile || pnpm install --filt
 COPY apps/api apps/api
 RUN cd apps/api && pnpm prisma generate && pnpm build
 
-FROM node:22-alpine
+FROM node:22.23.4-alpine
 RUN corepack enable
 WORKDIR /app
 ENV NODE_ENV=production

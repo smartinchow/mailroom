@@ -3,7 +3,7 @@
 # Runtime env: API_URL, ADMIN_API_TOKEN, WEB_SESSION_SECRET, ADMIN_PASSWORD
 # (all server-side only; the admin token never reaches the browser).
 
-FROM node:22-alpine AS base
+FROM node:22.23.4-alpine AS base
 RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
 WORKDIR /repo
 
@@ -21,7 +21,7 @@ FROM deps AS build
 COPY apps/web apps/web
 RUN pnpm --filter @mailroom/web build
 
-FROM node:22-alpine AS runner
+FROM node:22.23.4-alpine AS runner
 ENV NODE_ENV=production \
     PORT=3000 \
     HOSTNAME=0.0.0.0

@@ -78,7 +78,22 @@ function isRetryable(err: unknown): boolean {
   return ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "EPIPE"].includes(code);
 }
 
-async function processSend(job: Job<SendJobData>, token?: string): Promise<void> {
+/** Give up on a message the carrier has refused to accept for this long. */
+const MAX_THROTTLE_DEFERRAL_MS = 12 * 3_600_000;
+
+/**
+ * How long to park a send the carrier refused with "slow down": Retry-After
+ * clamped to 1s..1h (five minutes when absent), plus up to 30s of jitter.
+ * Null for any other error, including a throttle after the send was accepted.
+ */
+export function throttleDelayMs(err: unknown): number | null {
+  const e = (err ?? {}) as { sendThrottled?: boolean; retryAfterInMs?: number };
+  if (e.sendThrottled !== true) return null;
+  const base = Math.min(3_600_000, Math.max(1_000, e.retryAfterInMs ?? 300_000));
+  return base + Math.floor(Math.random() * 30_000);
+}
+
+export async function processSend(job: Job<SendJobData>, token?: string): Promise<void> {
   const { messageId, carrierId } = job.data;
   const message = await prisma.message.findUnique({
     where: { id: messageId },
@@ -174,6 +189,14 @@ async function processSend(job: Job<SendJobData>, token?: string): Promise<void>
     stop();
     const detail = err instanceof Error ? err.message : String(err);
     await prisma.message.update({ where: { id: messageId }, data: { lastError: detail.slice(0, 2000) } });
+    const delayMs = throttleDelayMs(err);
+    if (delayMs != null && Date.now() - message.queuedAt.getTime() < MAX_THROTTLE_DEFERRAL_MS) {
+      // Not a failure and not in flight: park the job without using an attempt.
+      logger.warn({ messageId, carrier: carrier.type, delayMs }, "carrier throttled, deferring send");
+      await prisma.message.update({ where: { id: messageId }, data: { status: "QUEUED" } });
+      await job.moveToDelayed(Date.now() + delayMs, token);
+      throw new DelayedError();
+    }
     logger.warn({ messageId, err: detail, attempt: job.attemptsMade + 1 }, "send attempt failed");
     if (isRetryable(err)) throw err;
     throw new UnrecoverableError(detail.slice(0, 2000));

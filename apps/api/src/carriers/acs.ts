@@ -1,4 +1,4 @@
-import { EmailClient } from "@azure/communication-email";
+import { EmailClient, type EmailClientOptions } from "@azure/communication-email";
 import { bareAddress } from "../address.js";
 import { safeEqual } from "../crypto.js";
 import { createAcsDomainProvisioner } from "./acs-domains.js";
@@ -32,8 +32,49 @@ const STATUS_MAP: Record<string, EventType | undefined> = {
 
 const HARD_SUPPRESS: ReadonlySet<EventType> = new Set(["BOUNCED"] as EventType[]);
 
-export function createAcsCarrier(config: AcsConfig): Carrier {
-  const client = new EmailClient(config.connectionString);
+/** Pause before the last status check, long enough for ACS to reject a bad send. */
+const STATUS_CHECK_DELAY_MS = 5_000;
+
+/** Retry-After of a throttled response in ms, or undefined when absent/unusable. */
+function retryAfterInMs(headers: { get(name: string): string | undefined }): number | undefined {
+  const ms = headers.get("retry-after-ms") ?? headers.get("x-ms-retry-after-ms");
+  if (ms && Number.isFinite(Number(ms))) return Number(ms);
+  const s = headers.get("retry-after");
+  return s && Number.isFinite(Number(s)) ? Number(s) * 1000 : undefined;
+}
+
+/**
+ * The SDK answers a 429 by sleeping out Retry-After (up to an hour) and then
+ * retrying with the original, by then expired, signature. That pins a worker
+ * slot and ends in a bogus "time difference" error. Fail at once instead.
+ * The plain Error (not a RestError) keeps the SDK's retry policy out of it.
+ */
+const failFastOn429: NonNullable<EmailClientOptions["additionalPolicies"]>[number] = {
+  position: "perRetry",
+  policy: {
+    name: "mailroomFailFastOn429",
+    async sendRequest(request, next) {
+      const response = await next(request);
+      if (response.status !== 429) return response;
+      throw Object.assign(new Error(`ACS throttled ${request.method} (429 Too Many Requests)`), {
+        statusCode: 429,
+        // Only a refused POST means "not sent": the worker may defer that one.
+        sendThrottled: request.method === "POST",
+        retryAfterInMs: retryAfterInMs(response.headers),
+      });
+    },
+  },
+};
+
+export function createAcsCarrier(
+  config: AcsConfig,
+  clientOptions: EmailClientOptions = {},
+  statusCheckDelayMs: number = STATUS_CHECK_DELAY_MS,
+): Carrier {
+  const client = new EmailClient(config.connectionString, {
+    ...clientOptions,
+    additionalPolicies: [...(clientOptions.additionalPolicies ?? []), failFastOn429],
+  });
 
   return {
     type: "acs",
@@ -48,7 +89,20 @@ export function createAcsCarrier(config: AcsConfig): Carrier {
       // the sender-username configuration on the ACS domain, not the payload.
       const sender = bareAddress(msg.from);
       if (!sender) throw new Error(`unparseable from address: ${msg.from}`);
-      const poller = await client.beginSend({
+      // Fed by the SDK for this send only: did ACS take the POST, under which
+      // operation id (== Event Grid data.messageId), and what did it last say?
+      const op = { accepted: false, id: undefined as string | undefined, status: "", error: "" };
+      const onResponse = (raw: { status: number; request: { method: string }; parsedBody?: unknown; headers: { get(n: string): string | undefined } }) => {
+        if (raw.status < 200 || raw.status >= 300) return;
+        const body = (raw.parsedBody ?? {}) as { id?: string; status?: string; error?: { message?: string } };
+        if (raw.request.method === "POST") {
+          op.accepted = true;
+          op.id = body.id ?? /\/operations\/([^/?#]+)/.exec(raw.headers.get("operation-location") ?? "")?.[1];
+        }
+        if (body.status) op.status = body.status.toLowerCase();
+        if (body.error?.message) op.error = body.error.message;
+      };
+      const message = {
         senderAddress: sender,
         recipients: {
           to: msg.to.map((address) => ({ address })),
@@ -67,17 +121,31 @@ export function createAcsCarrier(config: AcsConfig): Carrier {
               contentInBase64: a.content,
             }))
           : undefined,
-      });
-      // The operation id (== Event Grid data.messageId) is only exposed by the
-      // SDK once the LRO reaches a terminal state, so wait for it. At ACS
-      // quota scale (~100/hour) the blocked worker slot is irrelevant.
-      const result = await poller.pollUntilDone();
-      if (!result.id) throw new Error("ACS send returned no operation id");
-      if (result.status && String(result.status).toLowerCase() !== "succeeded") {
-        const err = result.error as { message?: string } | undefined;
-        throw new Error(`ACS send ${result.status}: ${err?.message ?? "unknown error"}`);
+      };
+
+      // At most two status checks per send (one inside beginSend, one here), not
+      // pollUntilDone: ACS throttles status reads, and polling every ~2s ran
+      // into that about 60 sends in. The checks only exist to catch an immediate
+      // ACS rejection; the real outcome arrives through Event Grid.
+      try {
+        const poller = await client.beginSend(message, { onResponse });
+        if (!poller.isDone()) {
+          await new Promise((r) => setTimeout(r, statusCheckDelayMs));
+          await poller.poll();
+        }
+      } catch (err) {
+        // Once ACS has accepted the POST the mail is going out. A failed status
+        // read must not surface as a failed send: a retry would be a duplicate.
+        if (!op.accepted) throw err;
       }
-      return { providerMessageId: result.id };
+      if (op.status === "failed" || op.status === "canceled") {
+        throw new Error(`ACS send ${op.status}: ${op.error || "unknown error"}`);
+      }
+      if (!op.id) {
+        if (!op.accepted) throw new Error("ACS send returned no operation id");
+        return { providerMessageId: `acs-unknown-${msg.id}` };
+      }
+      return { providerMessageId: op.id };
     },
 
     async verifyHook(raw: RawRequest): Promise<HookVerdict> {
